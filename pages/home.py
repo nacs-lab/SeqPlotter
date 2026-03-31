@@ -247,8 +247,10 @@ def create_default_figure(title = ''):
                          showlegend=False))
     return default_figure
 
-def create_new_block(id_num, chn_names, title, seq_name, params):
+def create_new_block(id_num, chn_names, title, seq_name, params, seq_pos=None, saved_channels=None, initial_figure=None):
     """Create a new block with a figure and channel selector."""
+    if initial_figure is None:
+        initial_figure = create_default_figure(title)
     if params:
         param_elem, _, _ = dict_to_dash_elem(params, 0, 0, id_num)
     else:
@@ -258,9 +260,10 @@ def create_new_block(id_num, chn_names, title, seq_name, params):
             id={'type': 'chn_selector', 'index': id_num},
             options=[name for name in chn_names],
             placeholder="Select a channel",
-            multi=True
+            multi=True,
+            value=saved_channels
         ),
-        dcc.Loading(dcc.Graph(id={'type': 'data_plotter', 'index': id_num}, figure=create_default_figure(title), mathjax=True), delay_show=200),
+        dcc.Loading(dcc.Graph(id={'type': 'data_plotter', 'index': id_num}, figure=initial_figure, mathjax=True), delay_show=200),
         #html.Div([
         #    html.Div("Min X: ", style={'display': 'inline-block', 'margin-right': '10px'}),
         #    dcc.Input(id={'type': 'min_X', 'index': id_num}, type='number', value='', style={'display': 'inline-block', 'width': '10%'}, debounce=True),
@@ -288,8 +291,9 @@ def create_new_block(id_num, chn_names, title, seq_name, params):
             , width=5)
         ]
         ),
-        dcc.Store(id={'type': 'chns_storage', 'index': id_num}, storage_type='memory'),
-        dcc.Store(id={'type': 'seq_name', 'index': id_num}, data=seq_name, storage_type='memory')
+        dcc.Store(id={'type': 'chns_storage', 'index': id_num}, storage_type='memory', data=saved_channels),
+        dcc.Store(id={'type': 'seq_name', 'index': id_num}, data=seq_name, storage_type='memory'),
+        dcc.Store(id={'type': 'seq_pos', 'index': id_num}, data=seq_pos, storage_type='memory')
     ]
 
 
@@ -329,6 +333,8 @@ latest_file_uploader = dbc.Row([
     dbc.Col([dbc.Button('Load Latest File', id='load-latest-file-btn', n_clicks=0, className='d-flex align-items-center mt-2')], width=2)
 ])
 seq_cache = dcc.Store(id='seq_cache', storage_type='memory')
+channel_prefs = dcc.Store(id='channel_prefs', storage_type='local')
+current_file = dcc.Store(id='current_file', storage_type='memory')
 figs_container = dcc.Tabs(id='figs-container', value='', children=[])
 #reset_block_signal = dcc.Store(id='reset_block_signal', data=0, storage_type='memory') # Used to reset blocks
 
@@ -351,7 +357,9 @@ layout = dbc.Container([
     latest_file_uploader,
     dbc.Row(add_figure_elem),
     dbc.Row(dbc.Col(html.Div([figs_container], style={"height": "100vh", "overflowY": "auto"}))),
-    seq_cache
+    seq_cache,
+    channel_prefs,
+    current_file
 ], fluid=True)
 
 @callback(
@@ -360,9 +368,11 @@ layout = dbc.Container([
     Input('add-figure-btn', 'n_clicks'),
     State('sequence_selector', 'value'),
     State(seq_cache, 'data'),
+    State('channel_prefs', 'data'),
+    State('current_file', 'data'),
     prevent_initial_call=True
 )
-def add_figure(n_clicks, seq_name, data):
+def add_figure(n_clicks, seq_name, data, channel_prefs, current_file):
     if data is None:
         return no_update, no_update
     seq_cache = data[0]
@@ -370,11 +380,31 @@ def add_figure(n_clicks, seq_name, data):
         return no_update, no_update
     if n_clicks > 0:
         seq_info = seq_cache[seq_name]
+        seq_pos = data[2][seq_name]  # stable position index (0, 1, 2, ...) regardless of name
         nchns = len(seq_info['outputs'])
         chn_names = [seq_info['outputs'][i]["name"] for i in range(nchns)]
         fig_id = f'{seq_name}_{n_clicks}'
         params = seq_info['params']
-        block = create_new_block(n_clicks, chn_names, seq_name, seq_name, params)
+        saved_channels = None
+        initial_figure = None
+        if channel_prefs and current_file in channel_prefs:
+            file_prefs = channel_prefs[current_file]
+            if str(seq_pos) in file_prefs:
+                saved_channels = [c for c in file_prefs[str(seq_pos)] if c in chn_names]
+        if saved_channels:
+            initial_figure = create_default_figure(seq_name)
+            chn_map = seq_info['chn_map']
+            chn_infos = seq_info['outputs']
+            for channel in saved_channels:
+                this_channel = int(chn_map[channel])
+                chn_info = chn_infos[this_channel]
+                x = np.array(chn_info['ts']) * 1e-9
+                y = np.array(chn_info['vals'])
+                yaxis = 'y' if np.max(y) < 1e6 else 'y2'
+                initial_figure.add_trace(go.Scatter(x=x, y=y, mode='lines+markers', name=channel,
+                                                     customdata=np.array(chn_info['ids']),
+                                                     xaxis='x', yaxis=yaxis))
+        block = create_new_block(n_clicks, chn_names, seq_name, seq_name, params, seq_pos, saved_channels, initial_figure)
         patch = Patch()
         patch.append(dcc.Tab(label=seq_name, id={'type': 'fig_tab', 'index': n_clicks, 'seq': seq_name}, value=fig_id, children=block))
 
@@ -398,8 +428,10 @@ def add_figure(n_clicks, seq_name, data):
     Output(figs_container, 'children', allow_duplicate=True),
     Output({'type': 'chns_storage', 'index': ALL}, 'data', allow_duplicate=True),
     Output({'type': 'seq_name', 'index': ALL}, 'data'),
+    Output({'type': 'seq_pos', 'index': ALL}, 'data'),
     Output({'type': 'add_bt_info', 'index': ALL}, 'data', allow_duplicate=True),
-    Input(file_uploader, 'contents'),   
+    Output('current_file', 'data'),
+    Input(file_uploader, 'contents'),
     Input(file_uploader, 'filename'),
     Input('load-latest-file-btn', 'n_clicks'),
     State('file_upload_path', 'value'),
@@ -412,23 +444,23 @@ def upload_file(contents, filename, n_clicks, file_path, cur_figs):
     triggered_id = ctx.triggered_id
     if triggered_id == 'upload-data':
         if contents is None:
-            return None, "Please upload a file.", no_update, no_update, no_update, no_update
+            return None, "Please upload a file.", no_update, no_update, no_update, no_update, no_update, no_update
         # strip off the prefix
         content_type, content_string = contents.split(',')
         decoded_bytes = base64.b64decode(content_string)
         res = process_data(decoded_bytes)
         #print(decoded_bytes)
-        return res, "Uploaded: " + filename, [], none_array, none_array, none_array
+        return res, "Uploaded: " + filename, [], none_array, none_array, none_array, none_array, filename
     if triggered_id == 'load-latest-file-btn':
         fullpath = get_latest_file(file_path, 'seq')
         if fullpath is None:
-            return None, "No file with extension .seq found in the specified directory.", no_update, no_update, no_update, no_update
+            return None, "No file with extension .seq found in the specified directory.", no_update, no_update, no_update, no_update, no_update, no_update
         fullpath = str(fullpath)
         with open(fullpath, 'rb') as f:
             bytes_data = f.read()
         res = process_data(bytes_data)
-        return res, "Loaded latest file: " + fullpath, [], none_array, none_array, none_array
-    return None, "Please upload a file.", no_update, no_update, no_update, no_update
+        return res, "Loaded latest file: " + fullpath, [], none_array, none_array, none_array, none_array, fullpath
+    return None, "Please upload a file.", no_update, no_update, no_update, no_update, no_update, no_update
 
 @callback(
     Output('sequence_selector', 'options'),
@@ -440,6 +472,28 @@ def update_sequence_selector(data):
     seq_cache = data[0]  # Get the sequence cache
     options = [seq_name for seq_name in seq_cache.keys()]
     return options
+
+@callback(
+    Output('channel_prefs', 'data'),
+    Input({'type': 'chns_storage', 'index': ALL}, 'data'),
+    State({'type': 'seq_pos', 'index': ALL}, 'data'),
+    State('channel_prefs', 'data'),
+    State('current_file', 'data'),
+    prevent_initial_call=True
+)
+def save_channel_prefs(all_chns_storage, all_seq_pos, channel_prefs, current_file):
+    if channel_prefs is None:
+        channel_prefs = {}
+    if current_file is None:
+        return no_update
+    if current_file not in channel_prefs:
+        channel_prefs[current_file] = {}
+    for seq_pos, selected in zip(all_seq_pos, all_chns_storage):
+        # Skip when selected is None — this happens when upload_file resets
+        # chns_storage, and we must not overwrite saved preferences in that case.
+        if seq_pos is not None and selected is not None:
+            channel_prefs[current_file][str(seq_pos)] = selected
+    return channel_prefs
 
 @callback(
     Output({'type': 'data_plotter', 'index': MATCH}, 'figure', allow_duplicate=True),
